@@ -12,6 +12,7 @@ import CoreData
 enum VideoFormat {
     case mp4
     case hls
+    case adaptive
     case unknown
 }
 
@@ -138,9 +139,9 @@ final class MediaViewModel: ObservableObject {
         cookies: [HTTPCookie]?
     ) async -> (ToastItem, MediaEntity?) {
         guard let url = URL(string: urlString) else { return (ToastItem(message: "Url not found!", status: .failure), nil) }
-        let videoType = await self.detectVideoFormat(url: url)
+        let videoType = await self.detectVideoFormat(url: url, referer: referer, cookies: cookies)
         switch videoType {
-        case .hls:
+        case .hls, .adaptive:
             do {
                 async let permUrl = self.hlsDownloadService.download(
                     from: url,
@@ -156,11 +157,11 @@ final class MediaViewModel: ObservableObject {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
                 
-                guard let media = try self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL) else {
+                guard let media = try await self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL) else {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
                 
-                return (ToastItem(message: "Successfully Downloaded HLS Video", status: .success), media)
+                return (ToastItem(message: "Successfully Downloaded Streamed Video", status: .success), media)
 //                return (ToastItem(message: "Successfully Downloaded HLS Video", status: .success), entity)
             } catch (let error) {
                 return (ToastItem(message: error.localizedDescription, status: .failure), nil)
@@ -177,7 +178,7 @@ final class MediaViewModel: ObservableObject {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
                 
-                guard let media = try self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: permUrl) else {
+                guard let media = try await self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: permUrl) else {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
                 
@@ -237,7 +238,7 @@ final class MediaViewModel: ObservableObject {
             // Handles Saving Media to CoreData
             do {
                 if let temporaryPlaintextVideoURL = try await item.loadTransferable(type: VideoFileTranferable.self)?.url {
-                    try saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL)
+                    try await saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL)
                 } else if let image_data = try? await item.loadTransferable(type: Data.self) {
                     // Code determines if image is either a gif
                     let supported_types = item.supportedContentTypes
@@ -318,7 +319,7 @@ final class MediaViewModel: ObservableObject {
     }
     
     @discardableResult
-    private func saveVideoToCoreData(to album: AlbumEntity, temporaryPlaintextVideoURL: URL) throws -> MediaEntity? {
+    private func saveVideoToCoreData(to album: AlbumEntity, temporaryPlaintextVideoURL: URL) async throws -> MediaEntity? {
         defer {
             try? mediaFileVaultService.deletePlainTextVideo(
                 at: temporaryPlaintextVideoURL
@@ -328,10 +329,10 @@ final class MediaViewModel: ObservableObject {
         let id = UUID()
         
         // Generate thumbnail and handle compression
-        guard let thumbnailImageData = temporaryPlaintextVideoURL.generateVideoThumbnail(),
-              let thumbnailImage = UIImage(data: thumbnailImageData),
+        let thumbnailImageData = try await temporaryPlaintextVideoURL.generateVideoThumbnail()
+        guard let thumbnailImage = UIImage(data: thumbnailImageData),
               let compressedImage = thumbnailImage.jpegData(compressionQuality: 0.5) else {
-            return nil
+            throw VideoThumbnailError.encodingFailed
         }
         
         // Encrypt Video File
@@ -378,15 +379,27 @@ final class MediaViewModel: ObservableObject {
         return url?.replacingOccurrences(of: "api", with: "") ?? url
     }
     
-    private func detectVideoFormat(url: URL) async -> VideoFormat {
+    private func detectVideoFormat(url: URL, referer: String?, cookies: [HTTPCookie]?) async -> VideoFormat {
         // Fast path: check path extension (ignores query params)
         let ext = url.pathExtension.lowercased()
+        if url.host?.lowercased() == "video.twimg.com", ext == "mp4" {
+            // Twitter commonly exposes fragmented/ranged MP4 sources to its MSE
+            // player. Remux them through FFmpeg instead of storing one response
+            // body as though it were already a standalone movie.
+            return .adaptive
+        }
         if ext == "mp4" || ext == "mov" { return .mp4 }
         if ext == "m3u8" { return .hls }
+        if ext == "mpd" { return .adaptive }
 
         // Fallback: HEAD request for Content-Type
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
+        if let referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        if let cookies, !cookies.isEmpty {
+            let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         guard let (_, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
               let contentType = http.value(forHTTPHeaderField: "Content-Type") else {
@@ -396,6 +409,7 @@ final class MediaViewModel: ObservableObject {
         let ct = contentType.lowercased()
         if ct.contains("video/mp4") || ct.contains("video/quicktime") { return .mp4 }
         if ct.contains("mpegurl") || ct.contains("m3u8") { return .hls }
+        if ct.contains("dash+xml") { return .adaptive }
 
         return .unknown
     }

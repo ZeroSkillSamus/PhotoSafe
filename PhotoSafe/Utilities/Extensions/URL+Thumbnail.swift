@@ -7,18 +7,47 @@
 
 import SwiftUI
 import AVKit
+import OSLog
+
+enum VideoThumbnailError: LocalizedError {
+    case generationFailed(Error)
+    case encodingFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .generationFailed(let error):
+            let nsError = error as NSError
+            return "The downloaded file is not a readable video (\(nsError.domain) \(nsError.code))."
+        case .encodingFailed:
+            return "The video thumbnail could not be encoded."
+        }
+    }
+}
 
 extension URL {
-    func generateVideoThumbnail() -> Data? {
-        let asset = AVAsset(url: self)
+    func generateVideoThumbnail() async throws -> Data {
+        let asset = AVURLAsset(url: self)
         let imageGenerator = AVAssetImageGenerator(asset: asset)
         imageGenerator.appliesPreferredTrackTransform = true
+        imageGenerator.requestedTimeToleranceBefore = .positiveInfinity
+        imageGenerator.requestedTimeToleranceAfter = .positiveInfinity
         
         do {
-            let cgImage = try imageGenerator.copyCGImage(at: CMTime.zero, actualTime: nil)
-            return UIImage(cgImage: cgImage).jpegData(compressionQuality: 1)
+            // A small offset is more reliable than zero for remuxed HLS files whose
+            // first decodable keyframe begins after the container timeline starts.
+            let requestedTime = CMTime(seconds: 0.1, preferredTimescale: 600)
+            let cgImage = try await imageGenerator.image(at: requestedTime).image
+            guard let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: 1) else {
+                throw VideoThumbnailError.encodingFailed
+            }
+            return data
         } catch {
-            return nil
+            let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PhotoSafe", category: "VideoThumbnail")
+            logger.error("Could not read video at \(self.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if let thumbnailError = error as? VideoThumbnailError {
+                throw thumbnailError
+            }
+            throw VideoThumbnailError.generationFailed(error)
         }
     }
     

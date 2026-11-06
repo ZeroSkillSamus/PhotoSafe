@@ -39,39 +39,302 @@ struct WebView: UIViewRepresentable {
         )
         config.userContentController.addUserScript(blockGeolocationScript)
 
-        // Intercept fetch/XHR to capture video URLs before MSE consumes them (Twitter/X)
+        // Intercept fetch/XHR to capture video URLs before MSE consumes them.
+        // MSE players also fetch many tiny media segments, so retain response
+        // metadata and prefer manifests/full files over those chunks.
         let captureVideoURLsScript = WKUserScript(
             source: """
             (function() {
                 var _captured = [];
+                var _activeVideo = null;
+                var _activeVideoAt = 0;
+                var _nextVideoID = 1;
                 window.__capturedVideoURLs = _captured;
+
+                function videoID(video) {
+                    if (!video) return null;
+                    if (!video.__photosafeVideoID) {
+                        video.__photosafeVideoID = 'photosafe-video-' + (_nextVideoID++);
+                    }
+                    return video.__photosafeVideoID;
+                }
+
+                document.addEventListener('play', function(event) {
+                    if (event.target && event.target.nodeName === 'VIDEO') {
+                        _activeVideo = event.target;
+                        _activeVideoAt = Date.now();
+                        videoID(_activeVideo);
+                    }
+                }, true);
 
                 function isVideoURL(url) {
                     return url && (
                         url.includes('.m3u8') ||
+                        url.includes('.mpd') ||
                         url.includes('video.twimg.com') ||
                         url.includes('/video/') ||
                         url.includes('.mp4') ||
+                        url.includes('.m4s') ||
                         url.includes('.ts')
                     );
+                }
+
+                function classifyVideoURL(url) {
+                    try {
+                        var parsed = new URL(url, window.location.href);
+                        var path = parsed.pathname.toLowerCase();
+                        var pathParts = path.split('/');
+                        var isManifest = path.endsWith('.m3u8') || path.endsWith('.mpd');
+                        var isMP4 = path.endsWith('.mp4');
+                        var isSubtitle = path.includes('/subtitles/') ||
+                            pathParts.some(function(part) {
+                                return part.charAt(0) === 's' && part.length > 1 &&
+                                    !isNaN(Number(part.slice(1)));
+                            }) ||
+                            parsed.searchParams.get('type') === 'subtitle' ||
+                            parsed.searchParams.get('track') === 'subtitle';
+                        var isSegmentExtension = path.endsWith('.m4s') || path.endsWith('.ts') ||
+                            path.endsWith('.cmfv') || path.endsWith('.cmfa');
+                        var hasSegmentPath = pathParts.some(function(part) {
+                            return part.startsWith('segment') ||
+                                part.startsWith('chunk') ||
+                                part.startsWith('fragment') ||
+                                part.startsWith('frag') ||
+                                part.startsWith('seg-') ||
+                                part.startsWith('seg_') ||
+                                part.startsWith('media-') ||
+                                part.startsWith('media_');
+                        });
+                        var hasByteRange = parsed.searchParams.has('range') ||
+                            parsed.searchParams.has('bytestart') ||
+                            parsed.searchParams.has('byteend');
+                        return {
+                            isManifest: isManifest,
+                            isMP4: isMP4,
+                            isSubtitle: isSubtitle,
+                            isSegment: !isManifest && (isSegmentExtension || hasSegmentPath || hasByteRange)
+                        };
+                    } catch (_) {
+                        return { isManifest: false, isMP4: false, isSubtitle: false, isSegment: true };
+                    }
+                }
+
+                function recordVideoURL(url, responseMetadata) {
+                    if (!url || !url.startsWith('http') || !isVideoURL(url)) return;
+
+                    var classification = classifyVideoURL(url);
+                    var contentLength = responseMetadata && responseMetadata.contentLength
+                        ? Number(responseMetadata.contentLength)
+                        : null;
+                    var contentRange = responseMetadata ? responseMetadata.contentRange : null;
+                    var contentType = responseMetadata ? responseMetadata.contentType : null;
+                    var isAuthoritative = !!(responseMetadata && responseMetadata.authoritative);
+                    var bitrate = responseMetadata && responseMetadata.bitrate
+                        ? Number(responseMetadata.bitrate)
+                        : 0;
+                    var isTinyResponse = contentLength !== null && contentLength > 0 && contentLength < 262144;
+                    var isSubtitleResponse = classification.isSubtitle ||
+                        (contentType && contentType.toLowerCase().includes('text/vtt'));
+                    // A Twitter MP4 is commonly fetched through byte ranges by MSE.
+                    // The URL still identifies the complete file, so a partial WebKit
+                    // response must not disqualify an otherwise clean MP4 URL.
+                    var isSegment = classification.isSegment ||
+                        (!classification.isManifest && !classification.isMP4 &&
+                            (!!contentRange || isTinyResponse));
+
+                    var score = 20;
+                    if (classification.isManifest) score = url.toLowerCase().includes('.m3u8') ? 100 : 95;
+                    else if (classification.isMP4) score = 70;
+                    else if (url.includes('video.twimg.com')) score = 65;
+                    else if (url.includes('/video/')) score = 50;
+                    if (isAuthoritative && classification.isManifest) score = 220;
+                    else if (isAuthoritative && classification.isMP4) {
+                        score = 180 + Math.min(Math.floor(bitrate / 100000), 30);
+                    }
+                    if (isSegment || isSubtitleResponse) score = -1;
+
+                    var activeVideoID = Date.now() - _activeVideoAt < 20000
+                        ? videoID(_activeVideo)
+                        : null;
+
+                    var existing = _captured.find(function(item) { return item.url === url; });
+                    if (existing) {
+                        if (existing.isAuthoritative && !isAuthoritative) {
+                            score = existing.score;
+                            isSegment = existing.isSegment;
+                            isSubtitleResponse = existing.isSubtitle;
+                        }
+                        existing.score = score;
+                        existing.isSegment = isSegment;
+                        existing.isSubtitle = isSubtitleResponse;
+                        existing.isAuthoritative = existing.isAuthoritative || isAuthoritative;
+                        existing.bitrate = Math.max(existing.bitrate || 0, bitrate);
+                        existing.contentLength = contentLength;
+                        existing.contentRange = contentRange;
+                        existing.contentType = contentType;
+                        existing.capturedAt = Date.now();
+                        if (activeVideoID) existing.videoID = activeVideoID;
+                    } else {
+                        _captured.push({
+                            url: url,
+                            score: score,
+                            isSegment: isSegment,
+                            isSubtitle: isSubtitleResponse,
+                            isAuthoritative: isAuthoritative,
+                            bitrate: bitrate,
+                            contentLength: contentLength,
+                            contentRange: contentRange,
+                            contentType: contentType,
+                            videoID: activeVideoID,
+                            capturedAt: Date.now()
+                        });
+                    }
+
+                    _captured.sort(function(a, b) {
+                        return b.score - a.score || b.capturedAt - a.capturedAt;
+                    });
+                    if (_captured.length > 40) _captured.length = 40;
+                }
+
+                function identityTokenWeights(contextValues) {
+                    var weights = {};
+                    (contextValues || []).forEach(function(context) {
+                        if (!context || !context.value) return;
+                        var matches = String(context.value).match(/[0-9]{8,}/g) || [];
+                        matches.forEach(function(token) {
+                            weights[token] = Math.max(weights[token] || 0, context.weight || 1);
+                        });
+                    });
+                    return weights;
+                }
+
+                function bestCapturedVideoURL(video, contextValues) {
+                    var candidates = _captured.filter(function(item) {
+                        return item.score > 0 && !item.isSegment;
+                    });
+                    if (candidates.length === 0) return null;
+                    if (candidates.length === 1) return candidates[0].url;
+
+                    var targetVideoID = videoID(video);
+                    var tokenWeights = identityTokenWeights(contextValues);
+                    var best = null;
+                    var bestScore = -1;
+                    var bestHasAssociation = false;
+
+                    for (var i = 0; i < _captured.length; i++) {
+                        var item = _captured[i];
+                        if (item.score <= 0 || item.isSegment) continue;
+
+                        var score = item.score;
+                        var associated = false;
+                        if (targetVideoID && item.videoID === targetVideoID) {
+                            score += 5000;
+                            associated = true;
+                        }
+
+                        var itemTokens = item.url.match(/[0-9]{8,}/g) || [];
+                        itemTokens.forEach(function(token) {
+                            if (tokenWeights[token]) {
+                                score += 300 * tokenWeights[token];
+                                associated = true;
+                            }
+                        });
+
+                        if (!best || score > bestScore) {
+                            best = item;
+                            bestScore = score;
+                            bestHasAssociation = associated;
+                        }
+                    }
+
+                    // With multiple videos, returning no URL is safer than silently
+                    // downloading a different post's video.
+                    return bestHasAssociation && best ? best.url : null;
+                }
+
+                window.__bestCapturedVideoURL = bestCapturedVideoURL;
+
+                function captureVideoVariants(value, depth, state) {
+                    if (!value || depth > 20 || state.visited > 20000) return;
+                    state.visited++;
+
+                    if (Array.isArray(value)) {
+                        value.forEach(function(item) {
+                            captureVideoVariants(item, depth + 1, state);
+                        });
+                        return;
+                    }
+                    if (typeof value !== 'object') return;
+
+                    if (Array.isArray(value.variants)) {
+                        value.variants.forEach(function(variant) {
+                            if (!variant || typeof variant.url !== 'string') return;
+                            var type = String(variant.content_type || variant.contentType || '').toLowerCase();
+                            if (type.includes('video/mp4') || type.includes('mpegurl') ||
+                                variant.url.includes('.m3u8') || variant.url.includes('.mpd')) {
+                                recordVideoURL(variant.url, {
+                                    authoritative: true,
+                                    bitrate: variant.bitrate || variant.bit_rate || 0,
+                                    contentType: type
+                                });
+                            }
+                        });
+                    }
+
+                    Object.keys(value).forEach(function(key) {
+                        captureVideoVariants(value[key], depth + 1, state);
+                    });
+                }
+
+                function inspectJSONResponse(response, responseURL, contentType) {
+                    if (!response || (!String(contentType || '').toLowerCase().includes('json') &&
+                        !String(responseURL || '').includes('/graphql/'))) return;
+                    try {
+                        response.clone().json().then(function(json) {
+                            captureVideoVariants(json, 0, { visited: 0 });
+                        }).catch(function() {});
+                    } catch (_) {}
                 }
 
                 var _fetch = window.fetch;
                 window.fetch = function() {
                     var input = arguments[0];
                     var url = typeof input === 'string' ? input : (input && input.url ? input.url : null);
-                    if (url && isVideoURL(url) && url.startsWith('http')) {
-                        _captured.unshift(url);
-                        if (_captured.length > 20) _captured.length = 20;
-                    }
-                    return _fetch.apply(this, arguments);
+                    recordVideoURL(url, null);
+                    return _fetch.apply(this, arguments).then(function(response) {
+                        var responseURL = response.url || url;
+                        try {
+                            recordVideoURL(responseURL, {
+                                contentLength: response.headers.get('Content-Length'),
+                                contentRange: response.headers.get('Content-Range'),
+                                contentType: response.headers.get('Content-Type')
+                            });
+                            inspectJSONResponse(response, responseURL, response.headers.get('Content-Type'));
+                        } catch (_) {}
+                        return response;
+                    });
                 };
 
                 var _open = XMLHttpRequest.prototype.open;
                 XMLHttpRequest.prototype.open = function(method, url) {
-                    if (typeof url === 'string' && isVideoURL(url) && url.startsWith('http')) {
-                        _captured.unshift(url);
-                        if (_captured.length > 20) _captured.length = 20;
+                    if (typeof url === 'string') {
+                        recordVideoURL(url, null);
+                        this.addEventListener('load', function() {
+                            try {
+                                recordVideoURL(this.responseURL || url, {
+                                    contentLength: this.getResponseHeader('Content-Length'),
+                                    contentRange: this.getResponseHeader('Content-Range'),
+                                    contentType: this.getResponseHeader('Content-Type')
+                                });
+                                var xhrContentType = this.getResponseHeader('Content-Type') || '';
+                                if (xhrContentType.toLowerCase().includes('json')) {
+                                    var json = this.responseType === 'json'
+                                        ? this.response
+                                        : JSON.parse(this.responseText);
+                                    captureVideoVariants(json, 0, { visited: 0 });
+                                }
+                            } catch (_) {}
+                        }, { once: true });
                     }
                     return _open.apply(this, arguments);
                 };
@@ -111,16 +374,67 @@ struct WebView: UIViewRepresentable {
                     });
                 }).observe(document.body, { childList: true, subtree: true });
 
-                // Resolve a real http/https URL from a video element (handles MSE blob URLs)
+                function addContextValue(values, value, weight) {
+                    if (value && typeof value === 'string') {
+                        values.push({ value: value, weight: weight });
+                    }
+                }
+
+                function collectVideoContext(video, path) {
+                    var values = [];
+                    addContextValue(values, video.poster, 10);
+                    addContextValue(values, video.currentSrc, 10);
+                    addContextValue(values, video.src, 10);
+
+                    var contextAttrs = ['src', 'poster', 'href', 'hls-url', 'data-hls-url',
+                        'data-src', 'data-video-src', 'packaged-media-json'];
+                    for (var i = 0; i < path.length; i++) {
+                        var pathElement = path[i];
+                        if (!pathElement || !pathElement.getAttribute) continue;
+                        for (var j = 0; j < contextAttrs.length; j++) {
+                            addContextValue(values, pathElement.getAttribute(contextAttrs[j]), 6);
+                        }
+                    }
+
+                    var article = video.closest ? video.closest('article') : null;
+                    if (article) {
+                        var media = article.querySelectorAll('video, img, source, a[href]');
+                        for (var k = 0; k < media.length && k < 80; k++) {
+                            addContextValue(values, media[k].currentSrc, 1);
+                            addContextValue(values, media[k].src, 1);
+                            addContextValue(values, media[k].poster, 1);
+                            addContextValue(values, media[k].href, 1);
+                        }
+                    }
+                    return values;
+                }
+
+                function isSubtitleVideoURL(value) {
+                    try {
+                        var parsed = new URL(value, window.location.href);
+                        var parts = parsed.pathname.toLowerCase().split('/');
+                        return parsed.pathname.toLowerCase().includes('/subtitles/') ||
+                            parts.some(function(part) {
+                                return part.charAt(0) === 's' && part.length > 1 &&
+                                    !isNaN(Number(part.slice(1)));
+                            }) ||
+                            parsed.searchParams.get('type') === 'subtitle' ||
+                            parsed.searchParams.get('track') === 'subtitle';
+                    } catch (_) {
+                        return false;
+                    }
+                }
+
+                // Resolve a real http/https URL from the pressed video element.
                 function resolveVideoSrc(video, path) {
                     var src = video.currentSrc || video.src;
-                    if (src && !src.startsWith('blob:')) return src;
+                    if (src && !src.startsWith('blob:') && !isSubtitleVideoURL(src)) return src;
 
                     // Check <source> children
                     var sources = video.querySelectorAll('source');
                     for (var i = 0; i < sources.length; i++) {
                         var s = sources[i].src;
-                        if (s && !s.startsWith('blob:')) return s;
+                        if (s && !s.startsWith('blob:') && !isSubtitleVideoURL(s)) return s;
                     }
 
                     // Scan composedPath — already pierces shadow DOM, includes shreddit-player wrapper
@@ -131,28 +445,47 @@ struct WebView: UIViewRepresentable {
                         for (var j = 0; j < videoAttrs.length; j++) {
                             var val = el.getAttribute(videoAttrs[j]);
                             if (!val) continue;
-                            // packaged-media-json is a JSON blob — extract first m3u8 URL from it
+                            // packaged-media-json is a JSON blob — prefer its adaptive manifest.
                             if (val.charAt(0) === '{') {
                                 try {
-                                    var m = JSON.stringify(JSON.parse(val)).match(/"(https?:[^"]+\\.m3u8[^"]*)"/);
-                                    if (m) return m[1];
+                                    var m = JSON.stringify(JSON.parse(val)).match(/"(https?:[^"]+\\.(?:m3u8|mpd)[^"]*)"/);
+                                    if (m && !isSubtitleVideoURL(m[1])) return m[1];
                                 } catch(e) {}
                             }
-                            if (!val.startsWith('blob:') && (val.startsWith('http') || val.includes('.m3u8'))) return val;
+                            if (!val.startsWith('blob:') && !isSubtitleVideoURL(val) &&
+                                (val.startsWith('http') || val.includes('.m3u8') || val.includes('.mpd'))) return val;
                         }
                     }
 
-                    // Twitter/MSE fallback: use most recently captured m3u8 URL
-                    if (window.__capturedVideoURLs && window.__capturedVideoURLs.length > 0) {
-                        return window.__capturedVideoURLs[0];
+                    // MSE fallback: associate the captured source with this element by
+                    // playback ownership and media IDs shared with its Twitter poster.
+                    if (window.__bestCapturedVideoURL) {
+                        return window.__bestCapturedVideoURL(video, collectVideoContext(video, path));
                     }
 
                     return null;
                 }
 
-                // Video detection — composedPath + elementFromPoint + playing video fallback
+                function videoAtPoint(x, y) {
+                    var videos = document.querySelectorAll('video');
+                    var match = null;
+                    var matchArea = Infinity;
+                    for (var i = 0; i < videos.length; i++) {
+                        var rect = videos[i].getBoundingClientRect();
+                        if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+                        var area = Math.max(rect.width * rect.height, 1);
+                        if (area < matchArea) {
+                            match = videos[i];
+                            matchArea = area;
+                        }
+                    }
+                    return match;
+                }
+
+                // Video detection — use the composed path or the video directly beneath the touch.
                 var videoTimer = null;
                 document.addEventListener('touchstart', function(e) {
+                    clearTimeout(videoTimer);
                     var path = e.composedPath ? e.composedPath() : [];
                     var video = null;
 
@@ -161,38 +494,21 @@ struct WebView: UIViewRepresentable {
                         if (path[i].nodeName === 'VIDEO') { video = path[i]; break; }
                     }
 
-                    // Pass 2: elementFromPoint + parent/sibling walk (handles overlay divs)
+                    // Pass 2: geometric hit-test (handles player controls and overlay divs).
                     if (!video && e.touches && e.touches[0]) {
-                        var el = document.elementFromPoint(e.touches[0].clientX, e.touches[0].clientY);
-                        var curr = el;
-                        var depth = 0;
-                        while (curr && depth < 8) {
-                            if (curr.nodeName === 'VIDEO') { video = curr; break; }
-                            // check children for video sibling
-                            var childVideo = curr.querySelector('video');
-                            if (childVideo) { video = childVideo; break; }
-                            curr = curr.parentElement;
-                            depth++;
-                        }
-                    }
-
-                    // Pass 3: any currently playing video on the page
-                    if (!video) {
-                        var all = document.querySelectorAll('video');
-                        for (var j = 0; j < all.length; j++) {
-                            if (all[j].currentTime > 0 || !all[j].paused) { video = all[j]; break; }
-                        }
+                        video = videoAtPoint(e.touches[0].clientX, e.touches[0].clientY);
                     }
 
                     if (!video) return;
-                    var src = resolveVideoSrc(video, path);
-                    if (!src) return;
                     videoTimer = setTimeout(function() {
+                        var src = resolveVideoSrc(video, path);
+                        if (!src) return;
                         window.webkit.messageHandlers.imageLongPress.postMessage({ src: src, type: 'video' });
                     }, DURATION);
                 }, { passive: true, capture: true });
                 document.addEventListener('touchend', function() { clearTimeout(videoTimer); }, { capture: true });
                 document.addEventListener('touchmove', function() { clearTimeout(videoTimer); }, { passive: true, capture: true });
+                document.addEventListener('touchcancel', function() { clearTimeout(videoTimer); }, { capture: true });
             })();
             """,
             injectionTime: .atDocumentEnd,

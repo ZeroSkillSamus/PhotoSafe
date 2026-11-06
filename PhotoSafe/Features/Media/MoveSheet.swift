@@ -199,8 +199,5 @@ struct MoveSheet: View {
         .presentationDragIndicator(.hidden)
         .presentationBackground(Color.c1_secondary.opacity(0.7))
         .interactiveDismissDisabled()
-        .onDisappear {
-            print("running?")
-        }
     }
 }
