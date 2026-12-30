@@ -12,6 +12,7 @@ import CoreData
 enum VideoFormat {
     case mp4
     case hls
+    case adaptive
     case unknown
 }
 
@@ -22,6 +23,9 @@ final class MediaViewModel: ObservableObject {
     private let mp4DownloadService: VideoDownloaderProtocol
     private let hlsDownloadService: VideoDownloaderProtocol
     private let mediaExportService: MediaExportServiceProtocol
+    
+    private let mediaFileVaultService: MediaFileVaultProtocol = MediaFileVaultService.shared
+    
     private let userDefaults: UserDefaults
     
     @Published var medias: [SelectMediaEntity] = []
@@ -135,9 +139,9 @@ final class MediaViewModel: ObservableObject {
         cookies: [HTTPCookie]?
     ) async -> (ToastItem, MediaEntity?) {
         guard let url = URL(string: urlString) else { return (ToastItem(message: "Url not found!", status: .failure), nil) }
-        let videoType = await self.detectVideoFormat(url: url)
+        let videoType = await self.detectVideoFormat(url: url, referer: referer, cookies: cookies)
         switch videoType {
-        case .hls:
+        case .hls, .adaptive:
             do {
                 async let permUrl = self.hlsDownloadService.download(
                     from: url,
@@ -149,16 +153,16 @@ final class MediaViewModel: ObservableObject {
                         }
                     })
 
-                guard let location = try await permUrl else {
+                guard let temporaryPlaintextVideoURL = try await permUrl else {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
-
-                let fallbackData = UIImage(systemName: "play.rectangle.fill")!.pngData()!
-                let imageData = location.generateVideoThumbnail() ?? fallbackData
-                let thumbnail = UIImage(data: imageData)?.jpegData(compressionQuality: 0.5) ?? imageData
-
-                let entity = self.add_media(to: album, type: .Video, image_data: imageData, thumbnail: thumbnail, video_path: location.absoluteString)
-                return (ToastItem(message: "Successfully Downloaded HLS Video", status: .success), entity)
+                
+                guard let media = try await self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL) else {
+                    return (ToastItem(message: "Failed to download", status: .failure), nil)
+                }
+                
+                return (ToastItem(message: "Successfully Downloaded Streamed Video", status: .success), media)
+//                return (ToastItem(message: "Successfully Downloaded HLS Video", status: .success), entity)
             } catch (let error) {
                 return (ToastItem(message: error.localizedDescription, status: .failure), nil)
             }
@@ -173,22 +177,12 @@ final class MediaViewModel: ObservableObject {
                 guard let permUrl else {
                     return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
-                if let image_data = permUrl.generateVideoThumbnail() {
-                    if let thumbnail = UIImage(data: image_data), let compressed_img = thumbnail.jpegData(compressionQuality: 0.5) {
-                       let entity = self.add_media(
-                            to: album,
-                            type: MediaType.Video,
-                            image_data: image_data,
-                            thumbnail: compressed_img,
-                            video_path: permUrl.absoluteString
-                        )
-                        return (ToastItem(message: "Successfully Downloaded MP4 Video", status: .success), entity)
-                    } else {
-                        return (ToastItem(message: "Failed to generate thumbnail", status: .failure), nil)
-                    }
-                } else {
-                    return (ToastItem(message: "Failed to download mp4 video", status: .failure), nil)
+                
+                guard let media = try await self.saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: permUrl) else {
+                    return (ToastItem(message: "Failed to download", status: .failure), nil)
                 }
+                
+                return (ToastItem(message: "Successfully Downloaded MP4 Video", status: .success), media)
             } catch (let error) {
                 return (ToastItem(message: error.localizedDescription, status: .failure), nil)
             }
@@ -243,33 +237,28 @@ final class MediaViewModel: ObservableObject {
             
             // Handles Saving Media to CoreData
             do {
-                if let video_url = try await item.loadTransferable(type: VideoFileTranferable.self)?.url {
-                    if let image_data = video_url.generateVideoThumbnail() {
-                        if let thumbnail = UIImage(data: image_data), let compressed_img = thumbnail.jpegData(compressionQuality: 0.5) {
-                            let _ = self.add_media(
-                                to: album,
-                                type: MediaType.Video,
-                                image_data: image_data,
-                                thumbnail: compressed_img,
-                                video_path: video_url.absoluteString
-                            )
-                        }
-                    }
+                if let temporaryPlaintextVideoURL = try await item.loadTransferable(type: VideoFileTranferable.self)?.url {
+                    try await saveVideoToCoreData(to: album, temporaryPlaintextVideoURL: temporaryPlaintextVideoURL)
                 } else if let image_data = try? await item.loadTransferable(type: Data.self) {
                     // Code determines if image is either a gif
                     let supported_types = item.supportedContentTypes
                     let isGIF = supported_types.contains(UTType.gif)
                     let type = isGIF ? MediaType.GIF : MediaType.Photo
-                    if let thumbnail = UIImage(data: image_data)?.thumbnail(), let compressed_img = thumbnail.jpegData(compressionQuality: 0.5)  {
-                        let _ = self.add_media(
-                            to: album,
-                            type: type,
-                            image_data: image_data,
-                            thumbnail: compressed_img
-                        )
-                    }
+                    guard let thumbnailImage = UIImage(data: image_data)?.thumbnail(),
+                          let thumbnailCompressed = thumbnailImage.jpegData(compressionQuality: 0.5) else {
+                              continue
+                          }
+                    
+                    let _ = self.add_media(
+                        to: album,
+                        type: type,
+                        image_data: image_data,
+                        thumbnail: thumbnailCompressed
+                    )
                 }
-            } catch {}
+            } catch {
+                
+            }
         }
         if shouldDeleteOriginals {  mediaSavingService.deleteAssets(asset_to_delete) } // Batch delete
         
@@ -329,6 +318,43 @@ final class MediaViewModel: ObservableObject {
         }
     }
     
+    @discardableResult
+    private func saveVideoToCoreData(to album: AlbumEntity, temporaryPlaintextVideoURL: URL) async throws -> MediaEntity? {
+        defer {
+            try? mediaFileVaultService.deletePlainTextVideo(
+                at: temporaryPlaintextVideoURL
+            )
+        }
+        
+        let id = UUID()
+        
+        // Generate thumbnail and handle compression
+        let thumbnailImageData = try await temporaryPlaintextVideoURL.generateVideoThumbnail()
+        guard let thumbnailImage = UIImage(data: thumbnailImageData),
+              let compressedImage = thumbnailImage.jpegData(compressionQuality: 0.5) else {
+            throw VideoThumbnailError.encodingFailed
+        }
+        
+        // Encrypt Video File
+        let encryptedFilePath = try mediaFileVaultService.encryptVideoFile(at: temporaryPlaintextVideoURL, id: id)
+        let media = self.add_media(
+            to: album,
+            id: id,
+            type: MediaType.Video,
+            image_data: thumbnailImageData,
+            thumbnail: compressedImage,
+            video_path: encryptedFilePath.lastPathComponent
+        )
+        
+        // Failed to generate coredata for some entry
+        guard let media else {
+            try? mediaFileVaultService.deleteEncryptedVideo(at: encryptedFilePath)
+            return nil
+        }
+        
+        return media
+    }
+    
     private func canDeleteOriginals() async -> Bool {
         let currentStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
 
@@ -353,17 +379,27 @@ final class MediaViewModel: ObservableObject {
         return url?.replacingOccurrences(of: "api", with: "") ?? url
     }
     
-    private func detectVideoFormat(url: URL) async -> VideoFormat {
-        //guard let url = URL(string: urlString) else { return .unknown }
-
+    private func detectVideoFormat(url: URL, referer: String?, cookies: [HTTPCookie]?) async -> VideoFormat {
         // Fast path: check path extension (ignores query params)
         let ext = url.pathExtension.lowercased()
+        if url.host?.lowercased() == "video.twimg.com", ext == "mp4" {
+            // Twitter commonly exposes fragmented/ranged MP4 sources to its MSE
+            // player. Remux them through FFmpeg instead of storing one response
+            // body as though it were already a standalone movie.
+            return .adaptive
+        }
         if ext == "mp4" || ext == "mov" { return .mp4 }
         if ext == "m3u8" { return .hls }
+        if ext == "mpd" { return .adaptive }
 
         // Fallback: HEAD request for Content-Type
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
+        if let referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        if let cookies, !cookies.isEmpty {
+            let cookieHeader = cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         guard let (_, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse,
               let contentType = http.value(forHTTPHeaderField: "Content-Type") else {
@@ -373,18 +409,27 @@ final class MediaViewModel: ObservableObject {
         let ct = contentType.lowercased()
         if ct.contains("video/mp4") || ct.contains("video/quicktime") { return .mp4 }
         if ct.contains("mpegurl") || ct.contains("m3u8") { return .hls }
+        if ct.contains("dash+xml") { return .adaptive }
 
         return .unknown
     }
     
     private func add_media(
         to album: AlbumEntity,
+        id: UUID = UUID(),
         type: MediaType,
         image_data: Data,
         thumbnail: Data,
         video_path: String? = nil
     ) -> MediaEntity? {
-        if let media_entity = try? self.service.save_media(to: album, type: type, imageData: image_data, thumbnail: thumbnail, videoPath: video_path) {
+        if let media_entity = try? self.service.save_media(
+            to: album,
+            id: id,
+            type: type,
+            imageData: image_data,
+            thumbnail: thumbnail,
+            videoPath: video_path
+        ) {
             let select_media = SelectMediaEntity(media: media_entity)
             self.medias.append(select_media) // add to list
             self.increment_alert_value()
@@ -408,8 +453,6 @@ final class MediaViewModel: ObservableObject {
     private func delete_from_medias(selected: SelectMediaEntity) {
         if let index = self.medias.firstIndex(of: selected) {
             self.medias.remove(at: index) //remove from list
-            
-            //self.medias_dict.removeValue(forKey: selected) // remove from dictionary
         }
     }
     
